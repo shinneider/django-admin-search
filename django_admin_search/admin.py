@@ -13,8 +13,6 @@ class AdvancedSearchAdmin(ModelAdmin):
         class to add custom filters in django admin
     """
     change_list_template = 'admin/custom_change_list.html'
-    advanced_search_fields = {}
-    search_form_data = None
 
     def get_queryset(self, request):
         """
@@ -33,33 +31,61 @@ class AdvancedSearchAdmin(ModelAdmin):
         """
         extra_context = extra_context or {}
         if hasattr(self, 'search_form'):
-            self.advanced_search_fields = {}
-            self.search_form_data = self.search_form(request.GET.dict())
-            self.extract_advanced_search_terms(request.GET)
-            extra_context.update({'asf': self.search_form_data})
+            search_form_data, _ = self.get_advanced_search(request)
+            self.remove_advanced_search_terms(request.GET, search_form_data)
+            extra_context.update({'asf': search_form_data})
 
         return super().changelist_view(request, extra_context=extra_context)
 
-    def extract_advanced_search_terms(self, request):
+    def get_advanced_search(self, request):
+        """
+            Bound search form and filled-in fields of this request.
+            Kept on the request, because one admin instance serves all requests concurrently.
+        """
+        if not hasattr(request, 'advanced_search'):
+            request.advanced_search = {}
+        if self not in request.advanced_search:
+            search_form_data = None
+            if hasattr(self, 'search_form'):
+                search_form_data = self.search_form(request.GET.dict())
+            request.advanced_search[self] = (
+                search_form_data, self.extract_advanced_search_terms(request.GET, search_form_data))
+        return request.advanced_search[self]
+
+    @staticmethod
+    def extract_advanced_search_terms(request_get, search_form_data):
         """
             allow to extract field values from request
         """
-        request._mutable = True  # pylint: disable=protected-access
+        advanced_search_fields = {}
 
-        if self.search_form_data is not None:
-            for key in self.search_form_data.fields.keys():
-                temp = request.pop(key, None)
+        if search_form_data is not None:
+            for key in search_form_data.fields.keys():
+                temp = request_get.getlist(key)
                 if temp:  # there is a field but it's empty so it's useless
-                    self.advanced_search_fields[key] = temp
+                    advanced_search_fields[key] = temp
 
-        request._mutable = False  # pylint: disable=protected-access
+        return advanced_search_fields
 
-    def get_request_field_value(self, field):
+    @staticmethod
+    def remove_advanced_search_terms(request_get, search_form_data):
+        """
+            remove the search form fields from request, so the changelist doesn't see them as lookups
+        """
+        request_get._mutable = True  # pylint: disable=protected-access
+
+        for key in search_form_data.fields.keys():
+            request_get.pop(key, None)
+
+        request_get._mutable = False  # pylint: disable=protected-access
+
+    @staticmethod
+    def get_request_field_value(field, advanced_search_fields):
         """
             check if field has value passed on request
         """
-        if field in self.advanced_search_fields:
-            value = self.advanced_search_fields[field][0]
+        if field in advanced_search_fields:
+            value = advanced_search_fields[field][0]
             return bool(value), value
 
         return False, None
@@ -91,7 +117,7 @@ class AdvancedSearchAdmin(ModelAdmin):
         """
         if hasattr(self, ('search_' + field)):
             return getattr(self, 'search_' + field)(field, field_value, form_field, request,
-                                                    self.advanced_search_fields)
+                                                    self.get_advanced_search(request)[1])
 
         return self.get_field_value_default(field, form_field, field_value, has_field_value, request)
 
@@ -100,12 +126,13 @@ class AdvancedSearchAdmin(ModelAdmin):
             Get form and mount filter query if form is not none
         """
         query = Q()
+        search_form_data, advanced_search_fields = self.get_advanced_search(request)
 
-        if self.search_form_data is None:
+        if search_form_data is None:
             return query
 
-        for field, form_field in self.search_form_data.fields.items():
-            has_field_value, field_value = self.get_request_field_value(field)
+        for field, form_field in search_form_data.fields.items():
+            has_field_value, field_value = self.get_request_field_value(field, advanced_search_fields)
             query &= self.get_field_value(field, form_field, field_value, has_field_value, request)
 
         return query
